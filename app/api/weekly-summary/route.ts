@@ -1,8 +1,17 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
+import {
+  buildDeepSeekRequestBody,
+  extractDeepSeekText,
+  parseDeepSeekResult,
+  resolveDeepSeekConfig
+} from "../../../lib/deepseek";
 import { getSupabaseAdmin } from "../../../lib/supabase";
 
+export const maxDuration = 60;
+
 const OWNER_KEY = "weekly_summaries";
+const DEEPSEEK_TIMEOUT_MS = 50_000;
 
 type WeeklyRecord = {
   date: string;
@@ -29,11 +38,6 @@ type StoredWeeklySummary = {
 
 type WeeklySummaryStore = Record<string, StoredWeeklySummary>;
 
-type DeepSeekChatResult = {
-  choices?: Array<{ message?: { content?: string } }>;
-  error?: { message?: string };
-};
-
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const summaryKey = (weekEnd: string, language: "zh" | "en") => `${weekEnd}:${language}`;
 
@@ -47,12 +51,6 @@ const readSummaryStore = async (supabase: SupabaseClient): Promise<WeeklySummary
   if (error) throw error;
   if (!data?.payload || typeof data.payload !== "object" || Array.isArray(data.payload)) return {};
   return data.payload as WeeklySummaryStore;
-};
-
-const extractOutputText = (result: DeepSeekChatResult) => {
-  const content = result.choices?.[0]?.message?.content;
-  if (typeof content !== "string") return "";
-  return content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 };
 
 const isValidPayload = (payload: unknown): payload is WeeklySummaryRequest => {
@@ -113,7 +111,7 @@ export async function POST(request: Request) {
     return NextResponse.json({ summary: saved.summary, fingerprint: saved.fingerprint, saved: true });
   }
 
-  const apiKey = process.env.DEEPSEEK_API_KEY;
+  const { apiKey, endpoint, model } = resolveDeepSeekConfig(process.env);
   if (!apiKey) {
     return NextResponse.json({ error: "服务端未配置 DEEPSEEK_API_KEY" }, { status: 503 });
   }
@@ -124,40 +122,41 @@ export async function POST(request: Request) {
     black: record.black.map((item) => item.trim().slice(0, 2000)).filter(Boolean).slice(0, 100)
   }));
 
-  const baseUrl = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com").replace(/\/$/, "");
   const systemPrompt =
     payload.language === "zh"
       ? "你是一位务实、克制的周复盘教练。只能依据用户提供的记录总结，不虚构事实。用中文输出，结构固定为：本周红榜、本周黑榜、关键规律、下周行动。合并重复内容，指出红黑榜之间可能的关联；下周行动给出 3 条具体、可执行、可检查的建议。使用简洁的 Markdown 小标题和项目符号。"
       : "You are a practical weekly review coach. Use only the supplied records and never invent facts. Respond in English with four concise Markdown sections: Red-list wins, Black-list lessons, Key patterns, and Next-week actions. Merge duplicates, connect related red and black items, and give exactly three concrete, checkable actions.";
+  const userPrompt = `Week: ${payload.weekStart} to ${payload.weekEnd}\n\nDaily records:\n${JSON.stringify(trimmedRecords, null, 2)}`;
 
-  const response = await fetch(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
-      messages: [
-        { role: "system", content: systemPrompt },
-        {
-          role: "user",
-          content: `Week: ${payload.weekStart} to ${payload.weekEnd}\n\nDaily records:\n${JSON.stringify(trimmedRecords, null, 2)}`
-        }
-      ],
-      temperature: 0.7,
-      max_tokens: 1200
-    })
-  });
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify(buildDeepSeekRequestBody({ model, systemPrompt, userPrompt })),
+      signal: AbortSignal.timeout(DEEPSEEK_TIMEOUT_MS)
+    });
+  } catch (error) {
+    console.error("DeepSeek weekly summary request error", error);
+    const isTimeout = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    return NextResponse.json(
+      { error: isTimeout ? "DeepSeek 请求超时，请稍后重试" : "无法连接到 DeepSeek 服务，请稍后重试" },
+      { status: isTimeout ? 504 : 502 }
+    );
+  }
 
-  const result = (await response.json()) as DeepSeekChatResult;
+  const rawBody = await response.text();
+  const result = parseDeepSeekResult(rawBody);
   if (!response.ok) {
-    const errorMessage = result.error?.message;
-    console.error("DeepSeek weekly summary failed", response.status, errorMessage);
+    const errorMessage = result?.error?.message;
+    console.error("DeepSeek weekly summary failed", response.status, errorMessage || rawBody.slice(0, 200));
     return NextResponse.json(
       { error: errorMessage || "DeepSeek 服务暂时不可用" },
       { status: response.status >= 400 && response.status < 500 ? 502 : response.status }
     );
   }
 
-  const summary = extractOutputText(result);
+  const summary = extractDeepSeekText(result);
   if (!summary) {
     return NextResponse.json({ error: "AI 没有返回可用的总结" }, { status: 502 });
   }
